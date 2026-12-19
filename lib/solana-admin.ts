@@ -16,6 +16,7 @@ import {
 } from "@coral-xyz/anchor";
 
 import bs58 from "bs58";
+import { createHash } from "crypto";
 
 import idl from "@/lib/idl/blockvote.json";
 
@@ -331,6 +332,158 @@ export async function sendVoterAirdrop(
   );
 
   return await sendAndConfirmTransaction(
+    connection,
+    tx,
+    [admin],
+    { commitment: "confirmed" }
+  );
+}
+
+/* =========================================================
+   CITIZEN-ID CLAIM (แทนตาราง verified_voters ใน Supabase)
+
+   กัน "บัตร 1 ใบ ยืนยันได้ 1 ครั้งต่อ election" โดยไม่ใช้ฐานข้อมูล:
+   สร้างบัญชี system ว่างๆ บน Solana ที่ address ถูกคำนวณแบบ deterministic
+   จาก (admin + HMAC ของเลขบัตร + election id) ด้วย createAccountWithSeed
+   - ถ้าบัญชีมีอยู่แล้ว = บัตรนี้เคยยืนยันแล้ว (สร้างซ้ำไม่ได้ เป็น atomic)
+   - address มาจาก HMAC ที่มี pepper ลับ จึงย้อนกลับเป็นเลขบัตรไม่ได้
+   - ไม่มี wallet ของผู้โหวตอยู่ในธุรกรรมนี้
+   - ถ้าขั้นต่อไปล้มเหลว สามารถ release เพื่อคืน SOL และเปิดให้ลองใหม่ได้
+========================================================= */
+
+export type CitizenClaim = {
+  address: PublicKey;
+  seed: string;
+};
+
+async function deriveCitizenClaim(
+  electionId: number | bigint,
+  citizenIdHash: string
+): Promise<CitizenClaim> {
+  const admin = loadAdminKeypair();
+
+  // seed ต้องยาวไม่เกิน 32 ไบต์ => ใช้ hex 32 ตัวอักษร (128 บิต)
+  const seed = createHash("sha256")
+    .update(
+      `blockvote-claim:${electionId.toString()}:${citizenIdHash}`
+    )
+    .digest("hex")
+    .slice(0, 32);
+
+  return {
+    seed,
+    address: await PublicKey.createWithSeed(
+      admin.publicKey,
+      seed,
+      SystemProgram.programId
+    ),
+  };
+}
+
+export type ClaimResult =
+  | { status: "claimed"; claim: CitizenClaim }
+  | { status: "duplicate" };
+
+export async function claimCitizenOnChain(
+  electionId: number | bigint,
+  citizenIdHash: string
+): Promise<ClaimResult> {
+  const admin = loadAdminKeypair();
+
+  const connection = new Connection(
+    RPC_URL,
+    "confirmed"
+  );
+
+  const claim = await deriveCitizenClaim(
+    electionId,
+    citizenIdHash
+  );
+
+  const existing =
+    await connection.getAccountInfo(
+      claim.address
+    );
+
+  if (existing) {
+    return { status: "duplicate" };
+  }
+
+  const lamports =
+    await connection.getMinimumBalanceForRentExemption(
+      0
+    );
+
+  const tx = new Transaction().add(
+    SystemProgram.createAccountWithSeed({
+      fromPubkey: admin.publicKey,
+      newAccountPubkey: claim.address,
+      basePubkey: admin.publicKey,
+      seed: claim.seed,
+      lamports,
+      space: 0,
+      programId: SystemProgram.programId,
+    })
+  );
+
+  try {
+    await sendAndConfirmTransaction(
+      connection,
+      tx,
+      [admin],
+      { commitment: "confirmed" }
+    );
+  } catch (error) {
+    // มีคนสร้างพร้อมกัน (race) => ถือว่าซ้ำ
+    const again =
+      await connection.getAccountInfo(
+        claim.address
+      );
+
+    if (again) {
+      return { status: "duplicate" };
+    }
+
+    throw error;
+  }
+
+  return { status: "claimed", claim };
+}
+
+/*
+ * ยกเลิก claim (ใช้ตอนขั้นตอนถัดไปล้มเหลว) โดยโอน SOL ทั้งหมดกลับ admin
+ * บัญชีจะถูกลบ ผู้ใช้ยืนยันใหม่ได้
+ */
+export async function releaseCitizenClaim(
+  claim: CitizenClaim
+): Promise<void> {
+  const admin = loadAdminKeypair();
+
+  const connection = new Connection(
+    RPC_URL,
+    "confirmed"
+  );
+
+  const info = await connection.getAccountInfo(
+    claim.address
+  );
+
+  if (!info) {
+    return;
+  }
+
+  const tx = new Transaction().add(
+    SystemProgram.transfer({
+      fromPubkey: claim.address,
+      basePubkey: admin.publicKey,
+      toPubkey: admin.publicKey,
+      lamports: info.lamports,
+      seed: claim.seed,
+      programId: SystemProgram.programId,
+    })
+  );
+
+  await sendAndConfirmTransaction(
     connection,
     tx,
     [admin],

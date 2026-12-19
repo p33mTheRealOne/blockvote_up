@@ -1885,7 +1885,7 @@ export default function VerifyPage() {
        *
        * สำคัญ:
        * walletAddress ถูกใช้เพื่อ register on-chain
-       * แต่ API จะไม่บันทึก wallet ลง Supabase
+       * แต่ API จะไม่บันทึก wallet คู่กับข้อมูลบัตร
        */
       const response =
         await fetch(
@@ -2869,8 +2869,8 @@ export default function VerifyPage() {
               <p className="text-[11px] leading-5 text-slate-500">
                 ระบบใช้ข้อมูลบัตรและใบหน้าเพื่อยืนยันตัวตนเท่านั้น
                 โดยเลขบัตรจะถูกประมวลผลเป็นค่า Hash
-                ก่อนบันทึก และระบบจะไม่บันทึก Wallet
-                ลงในฐานข้อมูล Supabase
+                ก่อนบันทึกลงบน Solana และระบบจะไม่บันทึก Wallet
+                คู่กับข้อมูลบัตรประชาชน
               </p>
             </div>
           </div>

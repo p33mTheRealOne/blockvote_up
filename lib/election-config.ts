@@ -1,11 +1,29 @@
+import { promises as fs } from "fs";
+import path from "path";
+
 import { DEFAULT_ELECTION_ID } from "@/lib/election";
 
 /*
- * Server-only: อ่าน/เขียน election_id ที่เปิดใช้งานทั้งเว็บ
- * เก็บใน Supabase ตาราง app_settings (key = "active_election")
+ * Server-only: อ่าน/เขียน election_id ที่เปิดใช้งานทั้งเว็บ (ไม่ใช้ฐานข้อมูล)
+ *
+ * ลำดับการหาค่า
+ *   1) ไฟล์ <DATA_DIR>/active-election.json  (ที่ admin ตั้งจากหน้า /admin)
+ *   2) env ACTIVE_ELECTION_ID
+ *   3) DEFAULT_ELECTION_ID ใน lib/election.ts
+ *
+ * หมายเหตุ: การเขียนไฟล์ใช้ได้บนเซิร์ฟเวอร์ที่ดิสก์ถาวร (VPS, Docker + volume,
+ * npm run dev/start) แต่บน serverless (เช่น Vercel) ดิสก์เขียนไม่ได้
+ * ให้เปลี่ยน election ผ่าน env ACTIVE_ELECTION_ID แล้ว redeploy แทน
  */
 
-const SETTING_KEY = "active_election";
+const DATA_DIR =
+  process.env.DATA_DIR ||
+  path.join(process.cwd(), ".data");
+
+const FILE_PATH = path.join(
+  DATA_DIR,
+  "active-election.json"
+);
 
 type StoredValue = {
   electionId: number;
@@ -15,27 +33,9 @@ type StoredValue = {
 
 export type ActiveElection = {
   electionId: number;
-  source: "db" | "default";
+  source: "file" | "env" | "default";
   ts: number | null;
 };
-
-// error code ที่แปลว่า "ยังไม่มีตาราง app_settings"
-function isMissingTable(error: {
-  code?: string;
-}): boolean {
-  return (
-    error.code === "42P01" ||
-    error.code === "PGRST205"
-  );
-}
-
-async function getClient() {
-  const { supabaseAdmin } = await import(
-    "@/lib/supabase-server"
-  );
-
-  return supabaseAdmin;
-}
 
 function parseStored(
   raw: unknown
@@ -63,48 +63,70 @@ function parseStored(
   };
 }
 
-/*
- * ถ้ายังไม่เคยตั้งค่า (ไม่มีแถว / ยังไม่สร้างตาราง) => ใช้ค่า default
- * ถ้าอ่าน DB ไม่ได้เพราะสาเหตุอื่น => throw
- * (ไม่ fallback เงียบๆ เพื่อไม่ให้เว็บสลับไปใช้ election ผิดตัว)
- */
-export async function getActiveElection(): Promise<ActiveElection> {
-  const supabase = await getClient();
+async function readFileValue(): Promise<StoredValue | null> {
+  try {
+    const text = await fs.readFile(
+      FILE_PATH,
+      "utf8"
+    );
 
-  const { data, error } = await supabase
-    .from("app_settings")
-    .select("value")
-    .eq("key", SETTING_KEY)
-    .maybeSingle();
-
-  if (error) {
-    if (isMissingTable(error)) {
-      return {
-        electionId: DEFAULT_ELECTION_ID,
-        source: "default",
-        ts: null,
-      };
+    return parseStored(JSON.parse(text));
+  } catch (error) {
+    // ยังไม่มีไฟล์ = ยังไม่เคยตั้งค่า
+    if (
+      (error as NodeJS.ErrnoException).code ===
+      "ENOENT"
+    ) {
+      return null;
     }
 
     throw new Error(
-      `อ่านค่า election จากฐานข้อมูลไม่สำเร็จ: ${error.message}`
+      `อ่านไฟล์ตั้งค่า election ไม่สำเร็จ: ${
+        error instanceof Error
+          ? error.message
+          : String(error)
+      }`
     );
   }
+}
 
-  const stored = parseStored(data?.value);
+function readEnvValue(): number | null {
+  const raw = process.env.ACTIVE_ELECTION_ID?.trim();
 
-  if (!stored) {
+  if (!raw || !/^\d+$/.test(raw)) {
+    return null;
+  }
+
+  const id = Number(raw);
+
+  return Number.isSafeInteger(id) ? id : null;
+}
+
+export async function getActiveElection(): Promise<ActiveElection> {
+  const stored = await readFileValue();
+
+  if (stored) {
     return {
-      electionId: DEFAULT_ELECTION_ID,
-      source: "default",
+      electionId: stored.electionId,
+      source: "file",
+      ts: stored.ts,
+    };
+  }
+
+  const fromEnv = readEnvValue();
+
+  if (fromEnv !== null) {
+    return {
+      electionId: fromEnv,
+      source: "env",
       ts: null,
     };
   }
 
   return {
-    electionId: stored.electionId,
-    source: "db",
-    ts: stored.ts,
+    electionId: DEFAULT_ELECTION_ID,
+    source: "default",
+    ts: null,
   };
 }
 
@@ -120,26 +142,7 @@ export async function setActiveElectionId(
   electionId: number,
   ts: number
 ): Promise<void> {
-  const supabase = await getClient();
-
-  const { data: existing, error: readError } =
-    await supabase
-      .from("app_settings")
-      .select("value")
-      .eq("key", SETTING_KEY)
-      .maybeSingle();
-
-  if (readError) {
-    if (isMissingTable(readError)) {
-      throw new Error(
-        "ยังไม่ได้สร้างตาราง app_settings ใน Supabase (รันไฟล์ supabase/app_settings.sql ก่อน)"
-      );
-    }
-
-    throw new Error(readError.message);
-  }
-
-  const previous = parseStored(existing?.value);
+  const previous = await readFileValue();
 
   if (previous && ts <= previous.ts) {
     throw new Error(
@@ -152,15 +155,32 @@ export async function setActiveElectionId(
     ts,
   };
 
-  const { error: writeError } = await supabase
-    .from("app_settings")
-    .upsert({
-      key: SETTING_KEY,
-      value,
-      updated_at: new Date().toISOString(),
+  try {
+    await fs.mkdir(DATA_DIR, {
+      recursive: true,
     });
 
-  if (writeError) {
-    throw new Error(writeError.message);
+    // เขียนไฟล์ชั่วคราวแล้ว rename เพื่อไม่ให้ไฟล์เสียถ้าโปรเซสดับกลางคัน
+    const tmp = `${FILE_PATH}.${process.pid}.tmp`;
+
+    await fs.writeFile(
+      tmp,
+      JSON.stringify(value),
+      "utf8"
+    );
+
+    await fs.rename(tmp, FILE_PATH);
+  } catch (error) {
+    console.error(
+      "write active election failed:",
+      error
+    );
+
+    throw new Error(
+      "บันทึกไฟล์ตั้งค่าไม่ได้ (เซิร์ฟเวอร์อาจเป็นแบบ read-only เช่น Vercel) " +
+        "ให้ตั้งค่า env ACTIVE_ELECTION_ID=" +
+        electionId +
+        " แล้ว redeploy แทน"
+    );
   }
 }

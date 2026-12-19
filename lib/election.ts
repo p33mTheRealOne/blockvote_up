@@ -1,8 +1,8 @@
 // Election เริ่มต้น (fallback)
 //
-// election ที่ใช้งานจริงทั้งเว็บถูกเก็บไว้ใน Supabase (ตาราง app_settings)
-// และเปลี่ยนได้จากหน้า /admin โดยไม่ต้องแก้โค้ด
-// ค่านี้ใช้เฉพาะตอนที่ admin ยังไม่เคยตั้งค่าเท่านั้น
+// election ที่ใช้งานจริงทั้งเว็บถูกเก็บในไฟล์ .data/active-election.json
+// (หรือ env ACTIVE_ELECTION_ID) และเปลี่ยนได้จากหน้า /admin โดยไม่ต้องแก้โค้ด
+// ค่านี้ใช้เฉพาะตอนที่ยังไม่เคยตั้งค่าเท่านั้น
 export const DEFAULT_ELECTION_ID = 8;
 
 // Wallet admin — ต้องตรงกับ ADMIN_PUBKEY ใน smart contract (programs/blockvote/src/lib.rs)

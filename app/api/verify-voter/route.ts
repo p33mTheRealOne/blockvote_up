@@ -2,10 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { createHmac } from "crypto";
 import { PublicKey, Connection } from "@solana/web3.js";
 
-import { supabaseAdmin } from "@/lib/supabase-server";
-
 import {
   VOTER_AIRDROP_LAMPORTS,
+  claimCitizenOnChain,
+  releaseCitizenClaim,
   deriveElectionPda,
   isVoterAlreadyRegistered,
   registerVoterOnChain,
@@ -292,80 +292,22 @@ export async function POST(
         .digest("hex");
 
     // -----------------------------------------
-    // Claim citizen ID for this election
+    // Claim citizen ID for this election (on-chain)
     //
-    // NO walletAddress is stored.
+    // สร้างบัญชีบน Solana ที่ address มาจาก hash ของบัตร
+    // ถ้ามีอยู่แล้ว = บัตรนี้เคยยืนยันแล้ว
+    // NO walletAddress is involved in this claim.
     // -----------------------------------------
 
-    const {
-      data: inserted,
-      error: insertError,
-    } = await supabaseAdmin
-      .from("verified_voters")
-      .insert({
-        election_id:
-          Number(electionIdBig),
+    let claimResult;
 
-        citizen_id_hash:
-          citizenIdHash,
-
-        face_similarity:
-          similarity,
-
-        face_confidence:
-          faceConfidence,
-      })
-      .select("id")
-      .single();
-
-    if (insertError) {
-      if (
-        insertError.code === "23505"
-      ) {
-        // ยืนยันว่า "ซ้ำจริง" = มีแถวของบัตรนี้ใน election นี้อยู่แล้ว
-        // ถ้าไม่มีแถวแบบนั้น แปลว่า unique constraint ในฐานข้อมูล
-        // ไม่ได้แยกตาม election (ต้องรัน supabase/verified_voters_per_election.sql)
-        const { data: existing } =
-          await supabaseAdmin
-            .from("verified_voters")
-            .select("id")
-            .eq(
-              "election_id",
-              Number(electionIdBig)
-            )
-            .eq(
-              "citizen_id_hash",
-              citizenIdHash
-            )
-            .maybeSingle();
-
-        if (!existing) {
-          console.error(
-            "verified_voters unique constraint is not per-election:",
-            insertError
-          );
-
-          return NextResponse.json(
-            {
-              error:
-                "ฐานข้อมูลตั้งค่าไม่ถูกต้อง (unique constraint ของ verified_voters ต้องแยกตามการเลือกตั้ง) กรุณาติดต่อผู้ดูแลระบบ",
-            },
-            { status: 500 }
-          );
-        }
-
-        return NextResponse.json(
-          {
-            error:
-              "บัตรประชาชนใบนี้เคยยืนยันตัวตนในการเลือกตั้งนี้แล้ว",
-          },
-          { status: 409 }
-        );
-      }
-
-      console.error(
-        insertError
+    try {
+      claimResult = await claimCitizenOnChain(
+        electionIdBig,
+        citizenIdHash
       );
+    } catch (claimError) {
+      console.error(claimError);
 
       return NextResponse.json(
         {
@@ -375,6 +317,29 @@ export async function POST(
         { status: 500 }
       );
     }
+
+    if (claimResult.status === "duplicate") {
+      return NextResponse.json(
+        {
+          error:
+            "บัตรประชาชนใบนี้เคยยืนยันตัวตนในการเลือกตั้งนี้แล้ว",
+        },
+        { status: 409 }
+      );
+    }
+
+    const claim = claimResult.claim;
+
+    const rollbackClaim = async () => {
+      try {
+        await releaseCitizenClaim(claim);
+      } catch (releaseError) {
+        console.error(
+          "release claim failed:",
+          releaseError
+        );
+      }
+    };
 
     // -----------------------------------------
     // Check wallet on-chain
@@ -388,10 +353,7 @@ export async function POST(
         );
 
       if (alreadyRegistered) {
-        await supabaseAdmin
-          .from("verified_voters")
-          .delete()
-          .eq("id", inserted.id);
+        await rollbackClaim();
 
         return NextResponse.json(
           {
@@ -404,10 +366,7 @@ export async function POST(
     } catch (error) {
       console.error(error);
 
-      await supabaseAdmin
-        .from("verified_voters")
-        .delete()
-        .eq("id", inserted.id);
+      await rollbackClaim();
 
       return NextResponse.json(
         {
@@ -482,10 +441,7 @@ export async function POST(
       );
 
       // Roll back DB claim
-      await supabaseAdmin
-        .from("verified_voters")
-        .delete()
-        .eq("id", inserted.id);
+      await rollbackClaim();
 
       return NextResponse.json(
         {
